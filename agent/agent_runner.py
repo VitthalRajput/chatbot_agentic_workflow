@@ -9,15 +9,31 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
 from dotenv import load_dotenv
 from langchain.agents import create_agent
+from langchain_core.tools import BaseTool
 from langchain_huggingface import ChatHuggingFace, HuggingFaceEndpoint
-from langchain_mcp_adapters.client import MultiServerMCPClient
-
-load_dotenv()
+from langchain_mcp_adapters.tools import load_mcp_tools
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ENV_FILE = PROJECT_ROOT / ".env"
 MCP_SERVER_SCRIPT = PROJECT_ROOT / "mcp_server" / "postgres_mcp.py"
+
+MCP_TIMEOUT_SECONDS = 15
+HF_TIMEOUT_SECONDS = 30
+AGENT_TIMEOUT_SECONDS = 90
+
+
+def _load_project_env() -> None:
+    load_dotenv(dotenv_path=ENV_FILE, override=True)
+
+
+_load_project_env()
 
 HF_TOKEN_PATTERN = re.compile(r"\bhf_[A-Za-z0-9]{10,}\b")
 BEARER_PATTERN = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
@@ -44,7 +60,7 @@ class AgentRunnerError(RuntimeError):
 
 
 def _get_required_env(name: str) -> str:
-    value = os.environ.get(name, "").strip()
+    value = os.getenv(name, "").strip()
     if not value:
         raise AgentRunnerError(
             f"Required environment variable '{name}' is not configured."
@@ -55,7 +71,7 @@ def _get_required_env(name: str) -> str:
 def _collect_sensitive_values() -> list[str]:
     secrets: list[str] = []
     for key in ("HUGGINGFACEHUB_API_TOKEN", "DATABASE_URL", "PG_ADMIN_URL"):
-        raw = os.environ.get(key, "").strip()
+        raw = os.getenv(key, "").strip()
         if not raw:
             continue
         secrets.append(raw)
@@ -86,57 +102,40 @@ def _build_chat_model(model_id: str, api_token: str) -> ChatHuggingFace:
         do_sample=False,
         temperature=0.0,
         repetition_penalty=1.0,
+        timeout=HF_TIMEOUT_SECONDS,
         huggingfacehub_api_token=api_token,
     )
     return ChatHuggingFace(llm=llm)
 
 
-def _build_mcp_client_env() -> dict[str, str]:
-    allowed_base_vars = (
-        "PATH",
-        "PATHEXT",
-        "SYSTEMROOT",
-        "COMSPEC",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-        "HOME",
-        "USERPROFILE",
-        "VIRTUAL_ENV",
-        "PYTHONIOENCODING",
-        "PYTHONUTF8",
-    )
-    env: dict[str, str] = {}
-    for key in allowed_base_vars:
-        val = os.environ.get(key)
-        if val is not None:
-            env[key] = val
+def _wrap_tool_with_timeout(tool: BaseTool, timeout_seconds: float) -> BaseTool:
+    original_coroutine = getattr(tool, "coroutine", None)
+    if original_coroutine is None:
+        return tool
 
-    database_url = os.environ.get("DATABASE_URL", "").strip()
-    if database_url:
-        env["DATABASE_URL"] = database_url
-    env["MCP_TRANSPORT"] = "stdio"
-    return env
+    async def _bounded_coroutine(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await asyncio.wait_for(
+                original_coroutine(*args, **kwargs),
+                timeout=timeout_seconds,
+            )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"MCP tool '{tool.name}' timed out after {timeout_seconds}s."
+            ) from exc
+
+    return tool.model_copy(update={"coroutine": _bounded_coroutine})
 
 
-async def _load_postgres_mcp_tools() -> list[Any]:
+def _build_server_parameters() -> StdioServerParameters:
+    _load_project_env()
     if not MCP_SERVER_SCRIPT.is_file():
         raise AgentRunnerError("MCP server entrypoint mcp_server/postgres_mcp.py was not found.")
-
-    client = MultiServerMCPClient(
-        {
-            "postgres": {
-                "transport": "stdio",
-                "command": sys.executable,
-                "args": [str(MCP_SERVER_SCRIPT)],
-                "env": _build_mcp_client_env(),
-            }
-        }
+    return StdioServerParameters(
+        command=sys.executable,
+        args=["-u", str(MCP_SERVER_SCRIPT)],
+        env=os.environ.copy(),
     )
-    tools = await client.get_tools()
-    if not tools:
-        raise AgentRunnerError("No tools were loaded from the PostgreSQL MCP server.")
-    return list(tools)
 
 
 def _extract_text_content(content: Any) -> str:
@@ -250,27 +249,54 @@ async def ask_agent(question: str) -> dict[str, Any]:
         raise ValueError("Question must be a non-empty string.")
 
     normalized_question = question.strip()
+    _load_project_env()
     secrets = _collect_sensitive_values()
 
     try:
         model_id = _get_required_env("HF_MODEL_ID")
         api_token = _get_required_env("HUGGINGFACEHUB_API_TOKEN")
+        _get_required_env("DATABASE_URL")
         secrets = _collect_sensitive_values()
 
         chat_model = _build_chat_model(model_id=model_id, api_token=api_token)
-        tools = await _load_postgres_mcp_tools()
+        server_params = _build_server_parameters()
 
-        agent = create_agent(
-            model=chat_model,
-            tools=tools,
-            system_prompt=SYSTEM_PROMPT,
-        )
+        async with stdio_client(server_params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await asyncio.wait_for(
+                    session.initialize(),
+                    timeout=MCP_TIMEOUT_SECONDS,
+                )
+                raw_tools = await asyncio.wait_for(
+                    load_mcp_tools(session),
+                    timeout=MCP_TIMEOUT_SECONDS,
+                )
+                if not raw_tools:
+                    raise AgentRunnerError(
+                        "No tools were loaded from the PostgreSQL MCP server."
+                    )
 
-        result = await agent.ainvoke(
-            {"messages": [{"role": "user", "content": normalized_question}]}
-        )
+                bounded_tools = [
+                    _wrap_tool_with_timeout(tool, MCP_TIMEOUT_SECONDS)
+                    for tool in raw_tools
+                ]
+                agent = create_agent(
+                    model=chat_model,
+                    tools=bounded_tools,
+                    system_prompt=SYSTEM_PROMPT,
+                )
+                result = await asyncio.wait_for(
+                    agent.ainvoke(
+                        {"messages": [{"role": "user", "content": normalized_question}]}
+                    ),
+                    timeout=AGENT_TIMEOUT_SECONDS,
+                )
     except ValueError:
         raise
+    except TimeoutError:
+        raise AgentRunnerError(
+            "Agent execution timed out waiting for MCP or model response."
+        ) from None
     except AgentRunnerError as exc:
         raise AgentRunnerError(_scrub_secrets(str(exc), secrets)) from None
     except Exception as exc:

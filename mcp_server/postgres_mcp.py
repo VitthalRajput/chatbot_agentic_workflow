@@ -1,19 +1,33 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import sys
 from datetime import date, datetime, time
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 import psycopg
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 from psycopg.rows import dict_row
 
-load_dotenv()
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ENV_FILE = PROJECT_ROOT / ".env"
+
+
+def _load_project_env() -> None:
+    load_dotenv(dotenv_path=ENV_FILE, override=True)
+
+
+_load_project_env()
 
 DEFAULT_ROW_LIMIT = 25
 MAX_ROW_LIMIT = 100
@@ -50,7 +64,8 @@ mcp = FastMCP("postgres-readonly-mcp")
 
 
 def _get_database_url() -> str:
-    database_url = os.environ.get("DATABASE_URL", "").strip()
+    _load_project_env()
+    database_url = os.getenv("DATABASE_URL", "").strip()
     if not database_url:
         raise RuntimeError("DATABASE_URL environment variable is not configured.")
     return database_url
@@ -391,7 +406,8 @@ async def run_select_query(sql: str, limit: int = DEFAULT_ROW_LIMIT) -> dict[str
 
 
 def main() -> None:
-    transport = os.environ.get("MCP_TRANSPORT", "stdio").strip().lower()
+    _load_project_env()
+    transport = os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
     if transport not in {"stdio", "streamable-http", "sse"}:
         transport = "stdio"
     mcp.run(transport=transport)
