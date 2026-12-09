@@ -244,7 +244,7 @@ def _extract_final_answer(messages: list[Any], secrets: list[str]) -> str:
     raise AgentRunnerError("Agent completed without producing a final answer.")
 
 
-async def run_agent_query(question: str) -> dict[str, Any]:
+async def ask_agent(question: str) -> dict[str, Any]:
     """Run an asynchronous read-only PostgreSQL agent query and return question, answer, and trace."""
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Question must be a non-empty string.")
@@ -292,11 +292,16 @@ async def run_agent_query(question: str) -> dict[str, Any]:
     }
 
 
+async def run_agent_query(question: str) -> dict[str, Any]:
+    """Backward-compatible wrapper around ask_agent."""
+    return await ask_agent(question)
+
+
 def main() -> None:
     if len(sys.argv) < 2:
         raise SystemExit("Usage: python -m agent.agent_runner \"<question>\"")
     question = " ".join(sys.argv[1:]).strip()
-    output = asyncio.run(run_agent_query(question))
+    output = asyncio.run(ask_agent(question))
     print(json.dumps(output, indent=2))
 
 
