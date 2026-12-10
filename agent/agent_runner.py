@@ -49,12 +49,18 @@ CODE_FENCE_PATTERN = re.compile(
 )
 
 SYSTEM_PROMPT = (
-    "You are a strictly read-only PostgreSQL assistant. "
-    "Before answering any database question, ALWAYS inspect the database by calling tools in order: "
-    "first list_tables, then describe_table on relevant tables, then run_select_query with read-only SELECT or CTE SELECT SQL. "
-    "NEVER write example SQL, guessed schemas, or fabricated data in your text response instead of calling a tool. "
-    "Never use INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, TRUNCATE, GRANT, REVOKE, comments, or multiple statements. "
-    "Base your final answer strictly on the rows returned by run_select_query."
+    "You are connected to a live PostgreSQL database through MCP tools. "
+    "NEVER write SQL in your text reply, NEVER ask the user for a schema, and NEVER guess table names. "
+    "To call a tool, respond ONLY with a <tool_call> JSON block.\n\n"
+    "Follow this exact tool sequence:\n"
+    "- Step 1: Call list_tables first:\n"
+    '<tool_call>{"name": "list_tables", "arguments": {}}</tool_call>\n'
+    "- Step 2: Call describe_table for relevant tables:\n"
+    '<tool_call>{"name": "describe_table", "arguments": {"table_name": "orders"}}</tool_call>\n'
+    "- Step 3: Call run_select_query with a single read-only SELECT statement "
+    "(never use INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, TRUNCATE, GRANT, REVOKE, comments, or multiple statements):\n"
+    '<tool_call>{"name": "run_select_query", "arguments": {"query": "SELECT * FROM orders LIMIT 50"}}</tool_call>\n'
+    "- Step 4: Only after receiving the tool result, answer the user's question directly using the returned rows."
 )
 
 
@@ -178,6 +184,14 @@ def _coerce_tool_call_dict(
             args_dict = parsed_args
     else:
         return None
+
+    if (
+        tool_name == "run_select_query"
+        and "query" in args_dict
+        and "sql" not in args_dict
+    ):
+        args_dict = dict(args_dict)
+        args_dict["sql"] = args_dict.pop("query")
 
     return {
         "name": tool_name,
