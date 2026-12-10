@@ -5,17 +5,18 @@ import json
 import os
 import re
 import sys
+import threading
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
-
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+from uuid import uuid4
 
 from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain_core.tools import BaseTool
-from langchain_huggingface import ChatHuggingFace, HuggingFaceEndpoint
+from langchain_huggingface import ChatHuggingFace, HuggingFacePipeline
 from langchain_mcp_adapters.tools import load_mcp_tools
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -25,7 +26,6 @@ ENV_FILE = PROJECT_ROOT / ".env"
 MCP_SERVER_SCRIPT = PROJECT_ROOT / "mcp_server" / "postgres_mcp.py"
 
 MCP_TIMEOUT_SECONDS = 15
-HF_TIMEOUT_SECONDS = 30
 AGENT_TIMEOUT_SECONDS = 90
 
 
@@ -39,24 +39,33 @@ HF_TOKEN_PATTERN = re.compile(r"\bhf_[A-Za-z0-9]{10,}\b")
 BEARER_PATTERN = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
 URI_SECRET_PATTERN = re.compile(r"postgres(?:ql)?://\S+", re.IGNORECASE)
 
+TOOL_CALL_TAG_PATTERN = re.compile(
+    r"<tool_call>\s*(.*?)\s*</tool_call>",
+    re.DOTALL | re.IGNORECASE,
+)
+CODE_FENCE_PATTERN = re.compile(
+    r"^```(?:json)?\s*(.*?)\s*```$",
+    re.DOTALL | re.IGNORECASE,
+)
+
 SYSTEM_PROMPT = (
-    "You are a strictly read-only PostgreSQL data analyst assistant. "
-    "Follow these mandatory rules for every request:\n"
-    "1. Always inspect the database schema first using list_tables and describe_table "
-    "before writing or executing any SQL query.\n"
-    "2. Only use run_select_query with read-only SELECT or CTE SELECT statements. "
-    "Never attempt INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, TRUNCATE, GRANT, "
-    "REVOKE, multi-statement SQL, comments, or administrative commands.\n"
-    "3. Never guess table names, column names, or data values. Verify every "
-    "identifier against describe_table output.\n"
-    "4. Ground your final answer strictly in the rows and metadata returned by the "
-    "MCP tools. Do not extrapolate, invent, or assume unreturned facts. If the "
-    "data is empty or unavailable, state that clearly."
+    "You are a strictly read-only PostgreSQL assistant. "
+    "Before answering any database question, ALWAYS inspect the database by calling tools in order: "
+    "first list_tables, then describe_table on relevant tables, then run_select_query with read-only SELECT or CTE SELECT SQL. "
+    "NEVER write example SQL, guessed schemas, or fabricated data in your text response instead of calling a tool. "
+    "Never use INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, TRUNCATE, GRANT, REVOKE, comments, or multiple statements. "
+    "Base your final answer strictly on the rows returned by run_select_query."
 )
 
 
 class AgentRunnerError(RuntimeError):
     """Safe runtime error raised when agent initialization or execution fails."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    hf_model_id: str
+    database_url: str
 
 
 def _get_required_env(name: str) -> str:
@@ -68,9 +77,22 @@ def _get_required_env(name: str) -> str:
     return value
 
 
+def _load_settings() -> Settings:
+    _load_project_env()
+    return Settings(
+        hf_model_id=_get_required_env("HF_MODEL_ID"),
+        database_url=_get_required_env("DATABASE_URL"),
+    )
+
+
 def _collect_sensitive_values() -> list[str]:
     secrets: list[str] = []
-    for key in ("HUGGINGFACEHUB_API_TOKEN", "DATABASE_URL", "PG_ADMIN_URL"):
+    for key in (
+        "HF_API_TOKEN",
+        "HUGGINGFACEHUB_API_TOKEN",
+        "DATABASE_URL",
+        "PG_ADMIN_URL",
+    ):
         raw = os.getenv(key, "").strip()
         if not raw:
             continue
@@ -94,18 +116,197 @@ def _scrub_secrets(text: str, secrets: list[str] | None = None) -> str:
     return scrubbed
 
 
-def _build_chat_model(model_id: str, api_token: str) -> ChatHuggingFace:
-    llm = HuggingFaceEndpoint(
-        repo_id=model_id,
+_MODEL_LOAD_LOCK = threading.Lock()
+
+
+def _extract_bound_tool_names(kwargs: dict[str, Any]) -> set[str]:
+    names: set[str] = set()
+    raw_tools = kwargs.get("tools")
+    if not isinstance(raw_tools, list):
+        return names
+    for item in raw_tools:
+        if isinstance(item, dict):
+            fn = item.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+                names.add(fn["name"])
+            elif isinstance(item.get("name"), str):
+                names.add(item["name"])
+        else:
+            tool_name = getattr(item, "name", None)
+            if isinstance(tool_name, str) and tool_name:
+                names.add(tool_name)
+    return names
+
+
+def _coerce_tool_call_dict(
+    payload: Any,
+    bound_tool_names: set[str],
+    require_bound_match: bool,
+) -> dict[str, Any] | None:
+    if not isinstance(payload, dict):
+        return None
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    tool_name = name.strip()
+    if require_bound_match and bound_tool_names and tool_name not in bound_tool_names:
+        return None
+    if require_bound_match and not bound_tool_names:
+        return None
+    if "arguments" in payload:
+        raw_args = payload.get("arguments")
+    elif "args" in payload:
+        raw_args = payload.get("args")
+    else:
+        return None
+
+    if raw_args is None:
+        args_dict: dict[str, Any] = {}
+    elif isinstance(raw_args, dict):
+        args_dict = raw_args
+    elif isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            args_dict = {}
+        else:
+            try:
+                parsed_args = json.loads(stripped)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(parsed_args, dict):
+                return None
+            args_dict = parsed_args
+    else:
+        return None
+
+    return {
+        "name": tool_name,
+        "args": args_dict,
+        "id": f"call_{uuid4().hex[:8]}",
+        "type": "tool_call",
+    }
+
+
+def _parse_tool_calls_from_text(
+    text: str,
+    bound_tool_names: set[str],
+) -> list[dict[str, Any]]:
+    if not text:
+        return []
+
+    parsed_calls: list[dict[str, Any]] = []
+    tag_matches = TOOL_CALL_TAG_PATTERN.findall(text)
+    for block in tag_matches:
+        candidate = block.strip()
+        fence_match = CODE_FENCE_PATTERN.match(candidate)
+        if fence_match:
+            candidate = fence_match.group(1).strip()
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        call = _coerce_tool_call_dict(
+            payload,
+            bound_tool_names=bound_tool_names,
+            require_bound_match=bool(bound_tool_names),
+        )
+        if call is not None:
+            parsed_calls.append(call)
+
+    if parsed_calls:
+        return parsed_calls
+
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(text)
+    while idx < length:
+        brace_pos = text.find("{", idx)
+        if brace_pos == -1:
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(text, brace_pos)
+        except json.JSONDecodeError:
+            idx = brace_pos + 1
+            continue
+        call = _coerce_tool_call_dict(
+            obj,
+            bound_tool_names=bound_tool_names,
+            require_bound_match=True,
+        )
+        if call is not None:
+            parsed_calls.append(call)
+        idx = max(end_pos, brace_pos + 1)
+
+    return parsed_calls
+
+
+class AsyncLocalChatHuggingFace(ChatHuggingFace):
+    def _generate(
+        self,
+        messages: list[Any],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        result = super()._generate(
+            messages,
+            stop=stop,
+            run_manager=run_manager,
+            **kwargs,
+        )
+        bound_tool_names = _extract_bound_tool_names(kwargs)
+        generations = getattr(result, "generations", None)
+        if not isinstance(generations, list):
+            return result
+
+        for generation in generations:
+            message = getattr(generation, "message", None)
+            if message is None:
+                continue
+            existing_calls = getattr(message, "tool_calls", None)
+            if existing_calls:
+                continue
+            text = _extract_text_content(getattr(message, "content", ""))
+            parsed_calls = _parse_tool_calls_from_text(text, bound_tool_names)
+            if parsed_calls:
+                message.tool_calls = parsed_calls
+                message.content = ""
+
+        return result
+
+    async def _agenerate(
+        self,
+        messages: list[Any],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        return await asyncio.to_thread(
+            self._generate,
+            messages,
+            stop=stop,
+            run_manager=None,
+            **kwargs,
+        )
+
+
+@lru_cache(maxsize=1)
+def _get_cached_chat_model(hf_model_id: str) -> AsyncLocalChatHuggingFace:
+    hf_pipeline = HuggingFacePipeline.from_model_id(
+        model_id=hf_model_id,
         task="text-generation",
-        max_new_tokens=1024,
-        do_sample=False,
-        temperature=0.0,
-        repetition_penalty=1.0,
-        timeout=HF_TIMEOUT_SECONDS,
-        huggingfacehub_api_token=api_token,
+        pipeline_kwargs={
+            "max_new_tokens": 512,
+            "do_sample": False,
+            "return_full_text": False,
+        },
     )
-    return ChatHuggingFace(llm=llm)
+    return AsyncLocalChatHuggingFace(llm=hf_pipeline)
+
+
+def _build_chat_model(settings: Settings) -> AsyncLocalChatHuggingFace:
+    with _MODEL_LOAD_LOCK:
+        return _get_cached_chat_model(settings.hf_model_id)
 
 
 def _wrap_tool_with_timeout(tool: BaseTool, timeout_seconds: float) -> BaseTool:
@@ -243,6 +444,21 @@ def _extract_final_answer(messages: list[Any], secrets: list[str]) -> str:
     raise AgentRunnerError("Agent completed without producing a final answer.")
 
 
+def _format_exception_details(exc: BaseException, secrets: list[str]) -> str:
+    if isinstance(exc, BaseExceptionGroup):
+        parts: list[str] = []
+        for sub_exc in exc.exceptions:
+            detail = _format_exception_details(sub_exc, secrets)
+            if detail:
+                parts.append(detail)
+        if parts:
+            return "; ".join(parts)
+    safe_detail = _scrub_secrets(str(exc), secrets)
+    if safe_detail:
+        return f"{type(exc).__name__}: {safe_detail}"
+    return type(exc).__name__
+
+
 async def ask_agent(question: str) -> dict[str, Any]:
     """Run an asynchronous read-only PostgreSQL agent query and return question, answer, and trace."""
     if not isinstance(question, str) or not question.strip():
@@ -253,12 +469,10 @@ async def ask_agent(question: str) -> dict[str, Any]:
     secrets = _collect_sensitive_values()
 
     try:
-        model_id = _get_required_env("HF_MODEL_ID")
-        api_token = _get_required_env("HUGGINGFACEHUB_API_TOKEN")
-        _get_required_env("DATABASE_URL")
+        settings = _load_settings()
         secrets = _collect_sensitive_values()
 
-        chat_model = _build_chat_model(model_id=model_id, api_token=api_token)
+        chat_model = await asyncio.to_thread(_build_chat_model, settings)
         server_params = _build_server_parameters()
 
         async with stdio_client(server_params) as (read_stream, write_stream):
@@ -299,13 +513,14 @@ async def ask_agent(question: str) -> dict[str, Any]:
         ) from None
     except AgentRunnerError as exc:
         raise AgentRunnerError(_scrub_secrets(str(exc), secrets)) from None
-    except Exception as exc:
-        safe_detail = _scrub_secrets(str(exc), secrets)
-        if not safe_detail:
-            safe_detail = "Agent execution failed."
+    except ExceptionGroup as exc:
+        inner_details = _format_exception_details(exc, secrets)
         raise AgentRunnerError(
-            f"Agent execution failed: {type(exc).__name__}: {safe_detail}"
+            f"Agent execution failed: {inner_details}"
         ) from None
+    except Exception as exc:
+        safe_detail = _format_exception_details(exc, secrets)
+        raise AgentRunnerError(f"Agent execution failed: {safe_detail}") from None
 
     messages = result.get("messages", []) if isinstance(result, dict) else []
     trace = _build_trace(messages, secrets)
