@@ -15,7 +15,8 @@ from uuid import uuid4
 
 from dotenv import load_dotenv
 from langchain.agents import create_agent
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import BaseTool
 from langchain_huggingface import ChatHuggingFace, HuggingFacePipeline
 from langchain_mcp_adapters.tools import load_mcp_tools
@@ -26,8 +27,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_ROOT / ".env"
 MCP_SERVER_SCRIPT = PROJECT_ROOT / "mcp_server" / "postgres_mcp.py"
 
-MCP_TIMEOUT_SECONDS = 15
-DEFAULT_AGENT_TIMEOUT_SECONDS = 120.0
+MCP_TIMEOUT_SECONDS = 60
+DEFAULT_AGENT_TIMEOUT_SECONDS = 300.0
 
 
 def _load_project_env() -> None:
@@ -322,17 +323,100 @@ def _make_tool_call(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _has_tool_in_history(
-    messages: list[Any],
-    previous_tool_calls: set[tuple[str, str]],
-    target_tool: str,
-) -> bool:
-    if any(name == target_tool for name, _ in previous_tool_calls):
-        return True
-    return any(
-        isinstance(msg, ToolMessage) and getattr(msg, "name", None) == target_tool
-        for msg in messages
+def _build_direct_tool_result(tool_calls: list[dict[str, Any]]) -> ChatResult:
+    return ChatResult(
+        generations=[
+            ChatGeneration(
+                message=AIMessage(
+                    content="",
+                    tool_calls=tool_calls,
+                )
+            )
+        ]
     )
+
+
+def _build_direct_text_result(content: str) -> ChatResult:
+    return ChatResult(
+        generations=[
+            ChatGeneration(
+                message=AIMessage(
+                    content=content,
+                    tool_calls=[],
+                )
+            )
+        ]
+    )
+
+
+def _extract_listed_tables(messages: list[Any]) -> tuple[bool, list[str], str | None]:
+    has_list_observation = False
+    tables: list[str] = []
+    seen: set[str] = set()
+    last_error: str | None = None
+
+    for msg in messages:
+        if not isinstance(msg, ToolMessage):
+            continue
+        if getattr(msg, "name", None) != "list_tables":
+            continue
+        has_list_observation = True
+        text = _extract_text_content(getattr(msg, "content", ""))
+        if not text:
+            continue
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("ok") is False:
+            last_error = str(payload.get("error") or "Failed to list database tables.")
+            continue
+        raw_tables = payload.get("tables")
+        if isinstance(raw_tables, list):
+            last_error = None
+            for item in raw_tables:
+                if isinstance(item, dict):
+                    table_name = item.get("table_name")
+                    if isinstance(table_name, str) and table_name and table_name not in seen:
+                        seen.add(table_name)
+                        tables.append(table_name)
+
+    return has_list_observation, tables, last_error
+
+
+def _extract_described_tables(messages: list[Any]) -> set[str]:
+    described: set[str] = set()
+    for msg in messages:
+        tool_calls = (
+            msg.get("tool_calls")
+            if isinstance(msg, dict)
+            else getattr(msg, "tool_calls", None)
+        )
+        if isinstance(tool_calls, list):
+            for call in tool_calls:
+                if isinstance(call, dict):
+                    name = call.get("name")
+                    args = call.get("args", {})
+                else:
+                    name = getattr(call, "name", None)
+                    args = getattr(call, "args", {})
+                if name == "describe_table" and isinstance(args, dict):
+                    table_name = args.get("table_name")
+                    if isinstance(table_name, str) and table_name.strip():
+                        described.add(table_name.strip())
+        if isinstance(msg, ToolMessage) and getattr(msg, "name", None) == "describe_table":
+            text = _extract_text_content(getattr(msg, "content", ""))
+            try:
+                payload = json.loads(text)
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict):
+                table_name = payload.get("table")
+                if isinstance(table_name, str) and table_name.strip():
+                    described.add(table_name.strip())
+    return described
 
 
 def _has_successful_select_in_history(messages: list[Any]) -> bool:
@@ -355,24 +439,17 @@ def _has_successful_select_in_history(messages: list[Any]) -> bool:
     return False
 
 
-def _is_duplicate_call_set(
-    candidate_calls: list[dict[str, Any]],
-    previous_tool_calls: set[tuple[str, str]],
-) -> bool:
-    return any(
-        isinstance(call, dict)
-        and isinstance(call.get("name"), str)
-        and _canonical_tool_call_key(call["name"], call.get("args", {}))
-        in previous_tool_calls
-        for call in candidate_calls
-    )
-
-
-def _pick_fallback_describe_table(previous_tool_calls: set[tuple[str, str]]) -> str:
-    orders_key = _canonical_tool_call_key("describe_table", {"table_name": "orders"})
-    if orders_key in previous_tool_calls:
-        return "users"
-    return "orders"
+def _normalize_select_call(call: dict[str, Any]) -> dict[str, Any]:
+    args = call.get("args")
+    args_dict = dict(args) if isinstance(args, dict) else {}
+    if "query" in args_dict and "sql" not in args_dict:
+        args_dict["sql"] = args_dict.pop("query")
+    return {
+        "name": "run_select_query",
+        "args": args_dict,
+        "id": str(call.get("id") or f"call_{uuid4().hex[:8]}"),
+        "type": "tool_call",
+    }
 
 
 def _extract_candidate_calls(
@@ -386,27 +463,30 @@ def _extract_candidate_calls(
     return _parse_tool_calls_from_text(text, bound_tool_names)
 
 
-class AsyncLocalChatHuggingFace(ChatHuggingFace):
-    def _reprompt_once(
-        self,
-        normalized_messages: list[Any],
-        instruction: str,
-        stop: list[str] | None,
-        run_manager: Any,
-        kwargs: dict[str, Any],
-    ) -> Any:
-        retry_messages = [*normalized_messages, HumanMessage(content=instruction)]
-        retry_result = super()._generate(
-            retry_messages,
-            stop=stop,
-            run_manager=run_manager,
-            **kwargs,
+def _normalize_messages_for_chat(
+    messages: list[Any],
+    has_successful_select: bool,
+) -> list[Any]:
+    prompt_suffix = (
+        "Summarize ONLY the returned database rows above in plain text WITHOUT any <tool_call>."
+        if has_successful_select
+        else "Now call run_select_query using ONLY exact table and column names from the schema above."
+    )
+    return [
+        HumanMessage(
+            content=(
+                f"[OBSERVATION from {msg.name or 'tool'}]\n"
+                f"{msg.content}\n\n"
+                f"{prompt_suffix}"
+            )
         )
-        retry_generations = getattr(retry_result, "generations", None)
-        if not isinstance(retry_generations, list) or not retry_generations:
-            return None
-        return getattr(retry_generations[0], "message", None)
+        if isinstance(msg, ToolMessage)
+        else msg
+        for msg in messages
+    ]
 
+
+class AsyncLocalChatHuggingFace(ChatHuggingFace):
     def _generate(
         self,
         messages: list[Any],
@@ -414,28 +494,35 @@ class AsyncLocalChatHuggingFace(ChatHuggingFace):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> Any:
-        previous_tool_calls = _collect_previous_tool_calls(messages)
-        has_listed = _has_tool_in_history(messages, previous_tool_calls, "list_tables")
-        has_described = _has_tool_in_history(
-            messages,
-            previous_tool_calls,
-            "describe_table",
-        )
-        has_successful_select = _has_successful_select_in_history(messages)
-        normalized_messages = [
-            HumanMessage(
-                content=(
-                    f"[OBSERVATION from {msg.name or 'tool'}]\n"
-                    f"{msg.content}\n\n"
-                    "Now either call the next required tool (describe_table or run_select_query) "
-                    "if you do not have the query rows yet, or if you already have the SELECT "
-                    "query results above, write the final plain-text answer immediately WITHOUT any <tool_call>."
-                )
+        has_listed, listed_tables, list_error = _extract_listed_tables(messages)
+        if not has_listed:
+            return _build_direct_tool_result([_make_tool_call("list_tables", {})])
+
+        if list_error:
+            return _build_direct_text_result(
+                f"Unable to inspect database tables: {list_error}"
             )
-            if isinstance(msg, ToolMessage)
-            else msg
-            for msg in messages
-        ]
+
+        if not listed_tables:
+            return _build_direct_text_result(
+                "No accessible tables were found in the database schema."
+            )
+
+        described_tables = _extract_described_tables(messages)
+        uninspected_tables = [t for t in listed_tables if t not in described_tables]
+        if uninspected_tables:
+            describe_calls = [
+                _make_tool_call("describe_table", {"table_name": table_name})
+                for table_name in uninspected_tables
+            ]
+            return _build_direct_tool_result(describe_calls)
+
+        has_successful_select = _has_successful_select_in_history(messages)
+        previous_tool_calls = _collect_previous_tool_calls(messages)
+        normalized_messages = _normalize_messages_for_chat(
+            messages,
+            has_successful_select=has_successful_select,
+        )
         result = super()._generate(
             normalized_messages,
             stop=stop,
@@ -452,113 +539,39 @@ class AsyncLocalChatHuggingFace(ChatHuggingFace):
             if message is None:
                 continue
 
+            if has_successful_select:
+                message.tool_calls = []
+                text = _extract_text_content(getattr(message, "content", ""))
+                cleaned_text = OPEN_TOOL_CALL_PATTERN.split(text, maxsplit=1)[0].strip()
+                if cleaned_text:
+                    message.content = cleaned_text
+                elif not text:
+                    message.content = "The database query returned the rows shown above."
+                continue
+
             candidate_calls = _extract_candidate_calls(message, bound_tool_names)
-            calls_select = any(
-                call.get("name") == "run_select_query" for call in candidate_calls
-            )
-
-            if not has_listed:
-                if (not candidate_calls or calls_select) and "list_tables" in bound_tool_names:
-                    message.tool_calls = [_make_tool_call("list_tables", {})]
-                    message.content = ""
-                elif candidate_calls and not _is_duplicate_call_set(
-                    candidate_calls,
-                    previous_tool_calls,
-                ):
-                    message.tool_calls = candidate_calls
-                    message.content = ""
-                elif "list_tables" in bound_tool_names:
-                    message.tool_calls = [_make_tool_call("list_tables", {})]
-                    message.content = ""
-                continue
-
-            if not has_described:
-                fallback_table = _pick_fallback_describe_table(previous_tool_calls)
-                is_duplicate = (
-                    _is_duplicate_call_set(candidate_calls, previous_tool_calls)
-                    if candidate_calls
-                    else False
-                )
-                if (
-                    (not candidate_calls or calls_select or is_duplicate)
-                    and "describe_table" in bound_tool_names
-                ):
-                    message.tool_calls = [
-                        _make_tool_call("describe_table", {"table_name": fallback_table})
-                    ]
-                    message.content = ""
-                elif candidate_calls:
-                    message.tool_calls = candidate_calls
-                    message.content = ""
-                continue
-
-            if not has_successful_select:
-                is_duplicate = (
-                    _is_duplicate_call_set(candidate_calls, previous_tool_calls)
-                    if candidate_calls
-                    else False
-                )
-                if candidate_calls and not is_duplicate:
-                    message.tool_calls = candidate_calls
-                    message.content = ""
+            valid_select_calls: list[dict[str, Any]] = []
+            for call in candidate_calls:
+                if call.get("name") != "run_select_query":
                     continue
-
-                retry_msg = self._reprompt_once(
-                    normalized_messages=normalized_messages,
-                    instruction=(
-                        "You must call run_select_query using ONLY the exact table and column names "
-                        "returned by describe_table above before answering. Respond ONLY with a "
-                        '<tool_call> JSON block using exact keys "name" and "arguments".'
-                    ),
-                    stop=stop,
-                    run_manager=run_manager,
-                    kwargs=kwargs,
+                normalized_call = _normalize_select_call(call)
+                call_key = _canonical_tool_call_key(
+                    "run_select_query",
+                    normalized_call["args"],
                 )
-                retry_calls = (
-                    _extract_candidate_calls(retry_msg, bound_tool_names)
-                    if retry_msg is not None
-                    else []
-                )
-                if retry_calls and not _is_duplicate_call_set(
-                    retry_calls,
-                    previous_tool_calls,
-                ):
-                    message.tool_calls = retry_calls
-                    message.content = ""
-                    continue
+                if call_key not in previous_tool_calls:
+                    valid_select_calls.append(normalized_call)
 
-                raise AgentRunnerError(
-                    "Agent did not execute a successful run_select_query before answering."
-                )
-
-            if not candidate_calls:
+            if valid_select_calls:
+                message.tool_calls = valid_select_calls
+                message.content = ""
+            else:
                 message.tool_calls = []
-                continue
-
-            if _is_duplicate_call_set(candidate_calls, previous_tool_calls):
-                retry_msg = self._reprompt_once(
-                    normalized_messages=normalized_messages,
-                    instruction=(
-                        "You already executed that exact tool call and received the rows above. "
-                        "Write the final plain-text answer immediately WITHOUT any <tool_call>."
-                    ),
-                    stop=stop,
-                    run_manager=run_manager,
-                    kwargs=kwargs,
+                raw_text = _extract_text_content(getattr(message, "content", ""))
+                cleaned_text = OPEN_TOOL_CALL_PATTERN.split(raw_text, maxsplit=1)[0].strip()
+                message.content = cleaned_text or (
+                    "Unable to construct a valid read-only SELECT query from the inspected schema."
                 )
-                retry_text = (
-                    _extract_text_content(getattr(retry_msg, "content", ""))
-                    if retry_msg is not None
-                    else ""
-                )
-                message.tool_calls = []
-                message.content = retry_text or (
-                    "Summarize the query results already returned."
-                )
-                continue
-
-            message.tool_calls = candidate_calls
-            message.content = ""
 
         return result
 
@@ -584,7 +597,7 @@ def _get_cached_chat_model(hf_model_id: str) -> AsyncLocalChatHuggingFace:
         model_id=hf_model_id,
         task="text-generation",
         pipeline_kwargs={
-            "max_new_tokens": 192,
+            "max_new_tokens": 128,
             "do_sample": False,
             "return_full_text": False,
         },
@@ -791,7 +804,7 @@ async def ask_agent(question: str) -> dict[str, Any]:
                 result = await asyncio.wait_for(
                     agent.ainvoke(
                         {"messages": [{"role": "user", "content": normalized_question}]},
-                        config={"recursion_limit": 8},
+                        config={"recursion_limit": 10},
                     ),
                     timeout=agent_timeout,
                 )
@@ -813,10 +826,6 @@ async def ask_agent(question: str) -> dict[str, Any]:
         raise AgentRunnerError(f"Agent execution failed: {safe_detail}") from None
 
     messages = result.get("messages", []) if isinstance(result, dict) else []
-    if not _has_successful_select_in_history(messages):
-        raise AgentRunnerError(
-            "Agent completed without a successful run_select_query execution."
-        )
     trace = _build_trace(messages, secrets)
     answer = _extract_final_answer(messages, secrets)
 
