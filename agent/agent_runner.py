@@ -27,7 +27,7 @@ ENV_FILE = PROJECT_ROOT / ".env"
 MCP_SERVER_SCRIPT = PROJECT_ROOT / "mcp_server" / "postgres_mcp.py"
 
 MCP_TIMEOUT_SECONDS = 15
-DEFAULT_AGENT_TIMEOUT_SECONDS = 180.0
+DEFAULT_AGENT_TIMEOUT_SECONDS = 120.0
 
 
 def _load_project_env() -> None:
@@ -61,17 +61,15 @@ LEADING_MARKER_PATTERN = re.compile(
 
 SYSTEM_PROMPT = (
     "You are connected to a live PostgreSQL database through MCP tools. "
-    "NEVER write SQL in your text reply, NEVER ask the user for a schema, and NEVER guess table or column names (such as customer_name). "
+    "NEVER write SQL in your text reply, NEVER ask the user for a schema, and NEVER guess table or column names. "
     'To call a tool, respond ONLY with a <tool_call> JSON block using exact keys "name" and "arguments".\n\n'
-    "Follow this exact tool sequence:\n"
-    "- Step 1: Call list_tables first to discover available tables:\n"
-    '<tool_call>{"name": "list_tables", "arguments": {}}</tool_call>\n'
-    "- Step 2: Call describe_table on every relevant table before writing SQL so you use only verified column names:\n"
-    '<tool_call>{"name": "describe_table", "arguments": {"table_name": "orders"}}</tool_call>\n'
-    "- Step 3: Call run_select_query with a single read-only SELECT statement using only columns confirmed by describe_table "
-    "(never use INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, TRUNCATE, GRANT, REVOKE, comments, or multiple statements):\n"
-    '<tool_call>{"name": "run_select_query", "arguments": {"query": "SELECT * FROM orders LIMIT 50"}}</tool_call>\n'
-    "- Step 4: Only after receiving the tool result, answer the user's question directly using the returned rows."
+    "Turn 1 MUST be list_tables:\n"
+    '<tool_call>{"name": "list_tables", "arguments": {}}</tool_call>\n\n'
+    "Turn 2 MUST be describe_table on all relevant tables. "
+    "Turn 3 is run_select_query using ONLY exact table and column names returned by describe_table. "
+    "If any tool returns ok=false, call describe_table to check the real columns instead of giving up.\n"
+    "Use only single read-only SELECT or CTE SELECT queries (never INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, TRUNCATE, GRANT, REVOKE, comments, or multiple statements). "
+    "After receiving the query rows, answer the user's question directly using only the returned rows."
 )
 
 
@@ -284,6 +282,100 @@ def _parse_tool_calls_from_text(
     return parsed_calls
 
 
+def _canonical_tool_call_key(name: str, args: Any) -> tuple[str, str]:
+    normalized_args = args if isinstance(args, dict) else {}
+    try:
+        serialized = json.dumps(normalized_args, sort_keys=True, default=str)
+    except TypeError:
+        serialized = str(normalized_args)
+    return (name, serialized)
+
+
+def _collect_previous_tool_calls(messages: list[Any]) -> set[tuple[str, str]]:
+    seen: set[tuple[str, str]] = set()
+    for msg in messages:
+        tool_calls = (
+            msg.get("tool_calls")
+            if isinstance(msg, dict)
+            else getattr(msg, "tool_calls", None)
+        )
+        if not isinstance(tool_calls, list):
+            continue
+        for call in tool_calls:
+            if isinstance(call, dict):
+                name = call.get("name")
+                args = call.get("args", {})
+            else:
+                name = getattr(call, "name", None)
+                args = getattr(call, "args", {})
+            if isinstance(name, str) and name.strip():
+                seen.add(_canonical_tool_call_key(name.strip(), args))
+    return seen
+
+
+def _has_tool_in_history(
+    messages: list[Any],
+    previous_tool_calls: set[tuple[str, str]],
+    target_tool: str,
+) -> bool:
+    if any(name == target_tool for name, _ in previous_tool_calls):
+        return True
+    return any(
+        isinstance(msg, ToolMessage) and getattr(msg, "name", None) == target_tool
+        for msg in messages
+    )
+
+
+def _apply_tool_call_guardrails(
+    message: Any,
+    candidate_calls: list[dict[str, Any]],
+    previous_tool_calls: set[tuple[str, str]],
+    bound_tool_names: set[str],
+    has_listed: bool,
+    has_described: bool,
+) -> None:
+    calls_select = any(
+        isinstance(call, dict) and call.get("name") == "run_select_query"
+        for call in candidate_calls
+    )
+    if calls_select and not has_described:
+        if not has_listed and "list_tables" in bound_tool_names:
+            message.tool_calls = [
+                {
+                    "name": "list_tables",
+                    "args": {},
+                    "id": f"call_{uuid4().hex[:8]}",
+                    "type": "tool_call",
+                }
+            ]
+            message.content = ""
+            return
+        message.tool_calls = []
+        message.content = (
+            "Schema inspection is required before running run_select_query. "
+            "Call describe_table on the relevant tables first."
+        )
+        return
+
+    has_duplicate = any(
+        isinstance(call, dict)
+        and isinstance(call.get("name"), str)
+        and _canonical_tool_call_key(call["name"], call.get("args", {}))
+        in previous_tool_calls
+        for call in candidate_calls
+    )
+    if has_duplicate:
+        message.tool_calls = []
+        message.content = (
+            "That exact tool call was already executed. "
+            "Summarize the observation already returned without repeating the tool call."
+        )
+        return
+
+    message.tool_calls = candidate_calls
+    message.content = ""
+
+
 class AsyncLocalChatHuggingFace(ChatHuggingFace):
     def _generate(
         self,
@@ -292,8 +384,23 @@ class AsyncLocalChatHuggingFace(ChatHuggingFace):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> Any:
+        previous_tool_calls = _collect_previous_tool_calls(messages)
+        has_listed = _has_tool_in_history(messages, previous_tool_calls, "list_tables")
+        has_described = _has_tool_in_history(
+            messages,
+            previous_tool_calls,
+            "describe_table",
+        )
         normalized_messages = [
-            HumanMessage(content=f"Tool `{msg.name or 'tool'}` returned:\n{msg.content}")
+            HumanMessage(
+                content=(
+                    f"[OBSERVATION from {msg.name or 'tool'}]\n"
+                    f"{msg.content}\n\n"
+                    "Now either call the next required tool (describe_table or run_select_query) "
+                    "if you do not have the query rows yet, or if you already have the SELECT "
+                    "query results above, write the final plain-text answer immediately WITHOUT any <tool_call>."
+                )
+            )
             if isinstance(msg, ToolMessage)
             else msg
             for msg in messages
@@ -315,12 +422,26 @@ class AsyncLocalChatHuggingFace(ChatHuggingFace):
                 continue
             existing_calls = getattr(message, "tool_calls", None)
             if existing_calls:
+                _apply_tool_call_guardrails(
+                    message=message,
+                    candidate_calls=list(existing_calls),
+                    previous_tool_calls=previous_tool_calls,
+                    bound_tool_names=bound_tool_names,
+                    has_listed=has_listed,
+                    has_described=has_described,
+                )
                 continue
             text = _extract_text_content(getattr(message, "content", ""))
             parsed_calls = _parse_tool_calls_from_text(text, bound_tool_names)
             if parsed_calls:
-                message.tool_calls = parsed_calls
-                message.content = ""
+                _apply_tool_call_guardrails(
+                    message=message,
+                    candidate_calls=parsed_calls,
+                    previous_tool_calls=previous_tool_calls,
+                    bound_tool_names=bound_tool_names,
+                    has_listed=has_listed,
+                    has_described=has_described,
+                )
 
         return result
 
@@ -346,7 +467,7 @@ def _get_cached_chat_model(hf_model_id: str) -> AsyncLocalChatHuggingFace:
         model_id=hf_model_id,
         task="text-generation",
         pipeline_kwargs={
-            "max_new_tokens": 256,
+            "max_new_tokens": 192,
             "do_sample": False,
             "return_full_text": False,
         },
@@ -552,7 +673,8 @@ async def ask_agent(question: str) -> dict[str, Any]:
                 )
                 result = await asyncio.wait_for(
                     agent.ainvoke(
-                        {"messages": [{"role": "user", "content": normalized_question}]}
+                        {"messages": [{"role": "user", "content": normalized_question}]},
+                        config={"recursion_limit": 8},
                     ),
                     timeout=agent_timeout,
                 )
