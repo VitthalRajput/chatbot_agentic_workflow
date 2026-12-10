@@ -313,6 +313,15 @@ def _collect_previous_tool_calls(messages: list[Any]) -> set[tuple[str, str]]:
     return seen
 
 
+def _make_tool_call(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": tool_name,
+        "args": args,
+        "id": f"call_{uuid4().hex[:8]}",
+        "type": "tool_call",
+    }
+
+
 def _has_tool_in_history(
     messages: list[Any],
     previous_tool_calls: set[tuple[str, str]],
@@ -326,57 +335,78 @@ def _has_tool_in_history(
     )
 
 
-def _apply_tool_call_guardrails(
-    message: Any,
+def _has_successful_select_in_history(messages: list[Any]) -> bool:
+    for msg in messages:
+        if not isinstance(msg, ToolMessage):
+            continue
+        if getattr(msg, "name", None) != "run_select_query":
+            continue
+        text = _extract_text_content(getattr(msg, "content", ""))
+        if not text:
+            continue
+        try:
+            payload = json.loads(text)
+            if isinstance(payload, dict) and payload.get("ok") is True:
+                return True
+        except json.JSONDecodeError:
+            lowered = text.replace(" ", "").lower()
+            if '"ok":true' in lowered:
+                return True
+    return False
+
+
+def _is_duplicate_call_set(
     candidate_calls: list[dict[str, Any]],
     previous_tool_calls: set[tuple[str, str]],
-    bound_tool_names: set[str],
-    has_listed: bool,
-    has_described: bool,
-) -> None:
-    calls_select = any(
-        isinstance(call, dict) and call.get("name") == "run_select_query"
-        for call in candidate_calls
-    )
-    if calls_select and not has_described:
-        if not has_listed and "list_tables" in bound_tool_names:
-            message.tool_calls = [
-                {
-                    "name": "list_tables",
-                    "args": {},
-                    "id": f"call_{uuid4().hex[:8]}",
-                    "type": "tool_call",
-                }
-            ]
-            message.content = ""
-            return
-        message.tool_calls = []
-        message.content = (
-            "Schema inspection is required before running run_select_query. "
-            "Call describe_table on the relevant tables first."
-        )
-        return
-
-    has_duplicate = any(
+) -> bool:
+    return any(
         isinstance(call, dict)
         and isinstance(call.get("name"), str)
         and _canonical_tool_call_key(call["name"], call.get("args", {}))
         in previous_tool_calls
         for call in candidate_calls
     )
-    if has_duplicate:
-        message.tool_calls = []
-        message.content = (
-            "That exact tool call was already executed. "
-            "Summarize the observation already returned without repeating the tool call."
-        )
-        return
 
-    message.tool_calls = candidate_calls
-    message.content = ""
+
+def _pick_fallback_describe_table(previous_tool_calls: set[tuple[str, str]]) -> str:
+    orders_key = _canonical_tool_call_key("describe_table", {"table_name": "orders"})
+    if orders_key in previous_tool_calls:
+        return "users"
+    return "orders"
+
+
+def _extract_candidate_calls(
+    message: Any,
+    bound_tool_names: set[str],
+) -> list[dict[str, Any]]:
+    existing_calls = getattr(message, "tool_calls", None)
+    if existing_calls:
+        return [dict(call) for call in existing_calls if isinstance(call, dict)]
+    text = _extract_text_content(getattr(message, "content", ""))
+    return _parse_tool_calls_from_text(text, bound_tool_names)
 
 
 class AsyncLocalChatHuggingFace(ChatHuggingFace):
+    def _reprompt_once(
+        self,
+        normalized_messages: list[Any],
+        instruction: str,
+        stop: list[str] | None,
+        run_manager: Any,
+        kwargs: dict[str, Any],
+    ) -> Any:
+        retry_messages = [*normalized_messages, HumanMessage(content=instruction)]
+        retry_result = super()._generate(
+            retry_messages,
+            stop=stop,
+            run_manager=run_manager,
+            **kwargs,
+        )
+        retry_generations = getattr(retry_result, "generations", None)
+        if not isinstance(retry_generations, list) or not retry_generations:
+            return None
+        return getattr(retry_generations[0], "message", None)
+
     def _generate(
         self,
         messages: list[Any],
@@ -391,6 +421,7 @@ class AsyncLocalChatHuggingFace(ChatHuggingFace):
             previous_tool_calls,
             "describe_table",
         )
+        has_successful_select = _has_successful_select_in_history(messages)
         normalized_messages = [
             HumanMessage(
                 content=(
@@ -420,28 +451,114 @@ class AsyncLocalChatHuggingFace(ChatHuggingFace):
             message = getattr(generation, "message", None)
             if message is None:
                 continue
-            existing_calls = getattr(message, "tool_calls", None)
-            if existing_calls:
-                _apply_tool_call_guardrails(
-                    message=message,
-                    candidate_calls=list(existing_calls),
-                    previous_tool_calls=previous_tool_calls,
-                    bound_tool_names=bound_tool_names,
-                    has_listed=has_listed,
-                    has_described=has_described,
+
+            candidate_calls = _extract_candidate_calls(message, bound_tool_names)
+            calls_select = any(
+                call.get("name") == "run_select_query" for call in candidate_calls
+            )
+
+            if not has_listed:
+                if (not candidate_calls or calls_select) and "list_tables" in bound_tool_names:
+                    message.tool_calls = [_make_tool_call("list_tables", {})]
+                    message.content = ""
+                elif candidate_calls and not _is_duplicate_call_set(
+                    candidate_calls,
+                    previous_tool_calls,
+                ):
+                    message.tool_calls = candidate_calls
+                    message.content = ""
+                elif "list_tables" in bound_tool_names:
+                    message.tool_calls = [_make_tool_call("list_tables", {})]
+                    message.content = ""
+                continue
+
+            if not has_described:
+                fallback_table = _pick_fallback_describe_table(previous_tool_calls)
+                is_duplicate = (
+                    _is_duplicate_call_set(candidate_calls, previous_tool_calls)
+                    if candidate_calls
+                    else False
+                )
+                if (
+                    (not candidate_calls or calls_select or is_duplicate)
+                    and "describe_table" in bound_tool_names
+                ):
+                    message.tool_calls = [
+                        _make_tool_call("describe_table", {"table_name": fallback_table})
+                    ]
+                    message.content = ""
+                elif candidate_calls:
+                    message.tool_calls = candidate_calls
+                    message.content = ""
+                continue
+
+            if not has_successful_select:
+                is_duplicate = (
+                    _is_duplicate_call_set(candidate_calls, previous_tool_calls)
+                    if candidate_calls
+                    else False
+                )
+                if candidate_calls and not is_duplicate:
+                    message.tool_calls = candidate_calls
+                    message.content = ""
+                    continue
+
+                retry_msg = self._reprompt_once(
+                    normalized_messages=normalized_messages,
+                    instruction=(
+                        "You must call run_select_query using ONLY the exact table and column names "
+                        "returned by describe_table above before answering. Respond ONLY with a "
+                        '<tool_call> JSON block using exact keys "name" and "arguments".'
+                    ),
+                    stop=stop,
+                    run_manager=run_manager,
+                    kwargs=kwargs,
+                )
+                retry_calls = (
+                    _extract_candidate_calls(retry_msg, bound_tool_names)
+                    if retry_msg is not None
+                    else []
+                )
+                if retry_calls and not _is_duplicate_call_set(
+                    retry_calls,
+                    previous_tool_calls,
+                ):
+                    message.tool_calls = retry_calls
+                    message.content = ""
+                    continue
+
+                raise AgentRunnerError(
+                    "Agent did not execute a successful run_select_query before answering."
+                )
+
+            if not candidate_calls:
+                message.tool_calls = []
+                continue
+
+            if _is_duplicate_call_set(candidate_calls, previous_tool_calls):
+                retry_msg = self._reprompt_once(
+                    normalized_messages=normalized_messages,
+                    instruction=(
+                        "You already executed that exact tool call and received the rows above. "
+                        "Write the final plain-text answer immediately WITHOUT any <tool_call>."
+                    ),
+                    stop=stop,
+                    run_manager=run_manager,
+                    kwargs=kwargs,
+                )
+                retry_text = (
+                    _extract_text_content(getattr(retry_msg, "content", ""))
+                    if retry_msg is not None
+                    else ""
+                )
+                message.tool_calls = []
+                message.content = retry_text or (
+                    "Summarize the query results already returned."
                 )
                 continue
-            text = _extract_text_content(getattr(message, "content", ""))
-            parsed_calls = _parse_tool_calls_from_text(text, bound_tool_names)
-            if parsed_calls:
-                _apply_tool_call_guardrails(
-                    message=message,
-                    candidate_calls=parsed_calls,
-                    previous_tool_calls=previous_tool_calls,
-                    bound_tool_names=bound_tool_names,
-                    has_listed=has_listed,
-                    has_described=has_described,
-                )
+
+            message.tool_calls = candidate_calls
+            message.content = ""
 
         return result
 
@@ -696,6 +813,10 @@ async def ask_agent(question: str) -> dict[str, Any]:
         raise AgentRunnerError(f"Agent execution failed: {safe_detail}") from None
 
     messages = result.get("messages", []) if isinstance(result, dict) else []
+    if not _has_successful_select_in_history(messages):
+        raise AgentRunnerError(
+            "Agent completed without a successful run_select_query execution."
+        )
     trace = _build_trace(messages, secrets)
     answer = _extract_final_answer(messages, secrets)
 
