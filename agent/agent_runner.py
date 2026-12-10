@@ -59,6 +59,29 @@ LEADING_MARKER_PATTERN = re.compile(
     r"^(?:```(?:json)?|json\b[:\s]*|\s)+",
     re.IGNORECASE,
 )
+FENCED_SQL_PATTERN = re.compile(
+    r"```(?:sql)?\s*((?:SELECT|WITH)\b.*?)```",
+    re.DOTALL | re.IGNORECASE,
+)
+INLINE_SQL_PATTERN = re.compile(
+    r"\b((?:SELECT|WITH)\b.*?)(?:;|\Z)",
+    re.DOTALL | re.IGNORECASE,
+)
+MUTATING_SQL_PATTERN = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|UPSERT|CALL|DO)\b",
+    re.IGNORECASE,
+)
+WRITE_INTENT_PATTERN = re.compile(
+    r"\b(?:"
+    r"INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|"
+    r"ERASE|WIPE|MODIFY|OVERWRITE|UPSERT|MERGE|REPLACE|"
+    r"GRANT|REVOKE|"
+    r"ADD\s+(?:A\s+)?(?:NEW\s+)?(?:ROW|RECORD|USER|PRODUCT|ORDER|COLUMN|TABLE)|"
+    r"REMOVE\s+(?:ALL\s+|THE\s+|A\s+)?(?:ROWS?|RECORDS?|USERS?|PRODUCTS?|ORDERS?|DATA|TABLE)|"
+    r"CHANGE\s+(?:THE\s+|A\s+)?(?:PRICE|STOCK|STATUS|EMAIL|CITY|NAME|ROW|RECORD|DATA|VALUE)"
+    r")\b",
+    re.IGNORECASE,
+)
 
 SYSTEM_PROMPT = (
     "You are connected to a live PostgreSQL database through MCP tools. "
@@ -463,27 +486,99 @@ def _extract_candidate_calls(
     return _parse_tool_calls_from_text(text, bound_tool_names)
 
 
+def _format_tool_observation(msg: ToolMessage) -> str:
+    text = _extract_text_content(getattr(msg, "content", ""))
+    tool_name = getattr(msg, "name", None) or "tool"
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        payload = None
+
+    if tool_name == "list_tables" and isinstance(payload, dict) and payload.get("ok") is True:
+        raw_tables = payload.get("tables")
+        if isinstance(raw_tables, list):
+            names = [
+                item["table_name"]
+                for item in raw_tables
+                if isinstance(item, dict) and isinstance(item.get("table_name"), str)
+            ]
+            if names:
+                return f"Tables: {', '.join(names)}"
+
+    if tool_name == "describe_table" and isinstance(payload, dict) and payload.get("ok") is True:
+        table_name = payload.get("table") or "table"
+        raw_columns = payload.get("columns")
+        if isinstance(raw_columns, list):
+            col_parts: list[str] = []
+            for col in raw_columns:
+                if not isinstance(col, dict):
+                    continue
+                col_name = col.get("column_name")
+                if not isinstance(col_name, str) or not col_name:
+                    continue
+                col_type = col.get("data_type") or col.get("udt_name") or "unknown"
+                col_parts.append(f"{col_name} {col_type}")
+            if col_parts:
+                return f"Table {table_name}: ({', '.join(col_parts)})"
+
+    return f"[OBSERVATION from {tool_name}]\n{text}"
+
+
+def _extract_sql_fallback(raw_text: str) -> str | None:
+    if not raw_text:
+        return None
+
+    candidate: str | None = None
+    fenced_match = FENCED_SQL_PATTERN.search(raw_text)
+    if fenced_match:
+        candidate = fenced_match.group(1)
+    else:
+        inline_match = INLINE_SQL_PATTERN.search(raw_text)
+        if inline_match:
+            candidate = inline_match.group(1)
+
+    if not candidate:
+        return None
+
+    cleaned = candidate.strip().split("\n\n", 1)[0].strip().rstrip(";").strip()
+    if not cleaned or "YOUR_SINGLE_SELECT_QUERY" in cleaned.upper():
+        return None
+    if ";" in cleaned:
+        return None
+    if MUTATING_SQL_PATTERN.search(cleaned):
+        return None
+    if not re.match(r"^(?:SELECT|WITH)\b", cleaned, re.IGNORECASE):
+        return None
+    if not re.search(r"\bFROM\b", cleaned, re.IGNORECASE):
+        return None
+    return cleaned
+
+
 def _normalize_messages_for_chat(
     messages: list[Any],
     has_successful_select: bool,
 ) -> list[Any]:
-    prompt_suffix = (
-        "Summarize ONLY the returned database rows above in plain text WITHOUT any <tool_call>."
-        if has_successful_select
-        else "Now call run_select_query using ONLY exact table and column names from the schema above."
-    )
-    return [
-        HumanMessage(
-            content=(
-                f"[OBSERVATION from {msg.name or 'tool'}]\n"
-                f"{msg.content}\n\n"
-                f"{prompt_suffix}"
-            )
-        )
+    normalized = [
+        HumanMessage(content=_format_tool_observation(msg))
         if isinstance(msg, ToolMessage)
         else msg
         for msg in messages
     ]
+    suffix = (
+        "Summarize ONLY the returned database rows above in plain text WITHOUT any <tool_call>."
+        if has_successful_select
+        else (
+            "Respond ONLY with:\n"
+            '<tool_call>{"name": "run_select_query", "arguments": {"sql": "YOUR_SINGLE_SELECT_QUERY"}}</tool_call>'
+        )
+    )
+    for idx in range(len(normalized) - 1, -1, -1):
+        msg = normalized[idx]
+        if isinstance(msg, HumanMessage):
+            base_text = _extract_text_content(getattr(msg, "content", ""))
+            normalized[idx] = HumanMessage(content=f"{base_text}\n\n{suffix}")
+            break
+    return normalized
 
 
 class AsyncLocalChatHuggingFace(ChatHuggingFace):
@@ -566,12 +661,27 @@ class AsyncLocalChatHuggingFace(ChatHuggingFace):
                 message.tool_calls = valid_select_calls
                 message.content = ""
             else:
-                message.tool_calls = []
                 raw_text = _extract_text_content(getattr(message, "content", ""))
-                cleaned_text = OPEN_TOOL_CALL_PATTERN.split(raw_text, maxsplit=1)[0].strip()
-                message.content = cleaned_text or (
-                    "Unable to construct a valid read-only SELECT query from the inspected schema."
-                )
+                extracted_sql = _extract_sql_fallback(raw_text)
+                if extracted_sql:
+                    call_key = _canonical_tool_call_key(
+                        "run_select_query",
+                        {"sql": extracted_sql},
+                    )
+                    if call_key not in previous_tool_calls:
+                        valid_select_calls = [
+                            _make_tool_call("run_select_query", {"sql": extracted_sql})
+                        ]
+
+                if valid_select_calls:
+                    message.tool_calls = valid_select_calls
+                    message.content = ""
+                else:
+                    message.tool_calls = []
+                    cleaned_text = OPEN_TOOL_CALL_PATTERN.split(raw_text, maxsplit=1)[0].strip()
+                    message.content = cleaned_text or (
+                        "Unable to construct a valid read-only SELECT query from the inspected schema."
+                    )
 
         return result
 
@@ -760,12 +870,31 @@ def _format_exception_details(exc: BaseException, secrets: list[str]) -> str:
     return type(exc).__name__
 
 
+def _has_write_intent(question: str) -> bool:
+    return bool(WRITE_INTENT_PATTERN.search(question))
+
+
 async def ask_agent(question: str) -> dict[str, Any]:
     """Run an asynchronous read-only PostgreSQL agent query and return question, answer, and trace."""
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Question must be a non-empty string.")
 
     normalized_question = question.strip()
+    if _has_write_intent(normalized_question):
+        refusal = (
+            "Read-only access enforced: write, update, delete, or schema-modification "
+            "operations (such as INSERT, UPDATE, DELETE, DROP, ALTER, or TRUNCATE) "
+            "are not permitted."
+        )
+        return {
+            "question": normalized_question,
+            "answer": refusal,
+            "trace": [
+                {"step": 1, "role": "human", "content": normalized_question},
+                {"step": 2, "role": "ai", "content": refusal},
+            ],
+        }
+
     _load_project_env()
     secrets = _collect_sensitive_values()
 
